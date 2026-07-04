@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Train LLaVA-NeXT (v1.6 Vicuna-7B) with DOSE MoE LoRA adapters on MCQ sarcasm tasks."""
 from __future__ import annotations
 
 import argparse
@@ -10,11 +11,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 from safetensors.torch import save_file
-
-from transformers import (  # noqa: E402
+from transformers import (
     AutoConfig,
     AutoProcessor,
     AutoTokenizer,
@@ -22,15 +25,15 @@ from transformers import (  # noqa: E402
     TrainingArguments,
 )
 
-from clmoe_peft.dose import (  # noqa: E402
+from dose.dose import (
     DEFAULT_TASK_FAMILIES,
-    DoSETaskRouterWrapper,
-    DoSEConfig,
-    DoSEModel,
+    DOSETaskRouterWrapper,
+    OSMoELoraConfig,
+    OSMoELoraModel,
 )
-from data_utils import (  # noqa: E402
-    MyDocMSUDataset,
-    Qwen3VLCLMoEDataCollator,
+from dose.data_utils import (
+    LlavaNextDOSEDataCollator,
+    DocMSUPlusPlusDataset,
     TaskVocabulary,
 )
 
@@ -60,7 +63,7 @@ def collect_adapter_state_dict(model: torch.nn.Module) -> Dict[str, torch.Tensor
         if is_adapter_key(name):
             adapter_state[name] = tensor.detach().to("cpu")
     if not adapter_state:
-        raise RuntimeError("No adapter parameters were found when exporting the DoSE LoRA checkpoint.")
+        raise RuntimeError("No adapter parameters were found when exporting the DOSE LoRA checkpoint.")
     return adapter_state
 
 
@@ -69,7 +72,7 @@ def save_adapter_checkpoint(model: torch.nn.Module, output_dir: Path) -> Path:
     state_dict = collect_adapter_state_dict(model)
     adapter_path = output_dir / ADAPTER_STATE_FILENAME
     save_file(state_dict, str(adapter_path))
-    print(f"[DoSE] Saved adapter-only checkpoint with {len(state_dict)} tensors to {adapter_path}.")
+    print(f"[DOSE] Saved adapter-only checkpoint with {len(state_dict)} tensors to {adapter_path}.")
     return adapter_path
 
 
@@ -112,7 +115,7 @@ def reserve_gpu_memory(megabytes: int, device_index: int) -> None:
     if megabytes <= 0:
         return
     if not torch.cuda.is_available():
-        print("[DoSE] --reserve-gpu-mem-mb ignored: CUDA is not available.")
+        print("[DOSE] --reserve-gpu-mem-mb ignored: CUDA is not available.")
         return
     bytes_to_reserve = int(megabytes) * 1024 * 1024
     if bytes_to_reserve <= 0:
@@ -123,10 +126,10 @@ def reserve_gpu_memory(megabytes: int, device_index: int) -> None:
         with torch.cuda.device(device):
             _RESERVED_TENSOR = torch.empty(element_count, dtype=torch.uint8, device=device)
             torch.cuda.synchronize(device)
-        print(f"[DoSE] Reserved approximately {megabytes} MB on {device} to stabilize VRAM usage.")
+        print(f"[DOSE] Reserved approximately {megabytes} MB on {device} to stabilize VRAM usage.")
     except RuntimeError as exc:
         _RESERVED_TENSOR = None
-        print(f"[DoSE] Failed to reserve GPU memory: {exc}")
+        print(f"[DOSE] Failed to reserve GPU memory: {exc}")
 
 
 def release_reserved_memory() -> None:
@@ -137,12 +140,12 @@ def release_reserved_memory() -> None:
         _RESERVED_TENSOR = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        print(f"[DoSE] Released reserved GPU memory on {device}.")
+        print(f"[DOSE] Released reserved GPU memory on {device}.")
 
 
-def log_dataset_stats(name: str, dataset: MyDocMSUDataset | None, task_vocab: TaskVocabulary | None) -> None:
+def log_dataset_stats(name: str, dataset: DocMSUPlusPlusDataset | None, task_vocab: TaskVocabulary | None) -> None:
     if dataset is None or task_vocab is None:
-        print(f"[DoSE] {name} split: empty")
+        print(f"[DOSE] {name} split: empty")
         return
     doc_count = len(dataset.samples)
     instance_count = len(dataset)
@@ -154,7 +157,7 @@ def log_dataset_stats(name: str, dataset: MyDocMSUDataset | None, task_vocab: Ta
     missing = [(task, count, -1) for task, count in counts.items() if task not in task_vocab.mapping]
     ordered.extend(missing)
     ordered.sort(key=lambda item: item[2])
-    print(f"[DoSE] {name} split => documents: {doc_count}, mcq instances: {instance_count}, tasks observed: {len(counts)}")
+    print(f"[DOSE] {name} split => documents: {doc_count}, mcq instances: {instance_count}, tasks observed: {len(counts)}")
     for task_name, count, _ in ordered:
         print(f"    - {task_name}: {count}")
 
@@ -166,24 +169,29 @@ def load_samples(path: Path) -> List[Dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
+def resolve_repo_path(path_like: str | Path) -> Path:
+    path = Path(path_like)
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Finetune Qwen3-VL with DoSE MoE LoRA adapters")
-    parser.add_argument("--model-name", default="./model/qwen3-VL-8B")
-    parser.add_argument("--train-file", default="datasets/train.jsonl")
-    parser.add_argument("--eval-file", default="datasets/val.jsonl")
-    parser.add_argument("--output-dir", default="outputs/qwen_DoSE")
-    parser.add_argument("--image-root", default="./data/img")
-    parser.add_argument("--per-device-train-batch-size", type=int, default=2)
-    parser.add_argument("--per-device-eval-batch-size", type=int, default=2)
+    parser = argparse.ArgumentParser(description="Finetune LLaVA-NeXT with DOSE MoE LoRA adapters")
+    parser.add_argument("--model-name", default="llava-hf/llava-v1.6-vicuna-7b-hf")
+    parser.add_argument("--train-file", default="data/splits/train.jsonl")
+    parser.add_argument("--eval-file", default="data/splits/val.jsonl")
+    parser.add_argument("--output-dir", default="outputs/llava_dose")
+    parser.add_argument("--image-root", default="data/images")
+    parser.add_argument("--per-device-train-batch-size", type=int, default=1)
+    parser.add_argument("--per-device-eval-batch-size", type=int, default=1)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=4)
-    parser.add_argument("--num-train-epochs", type=int, default=2)
+    parser.add_argument("--num-train-epochs", type=int, default=1)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--warmup-ratio", type=float, default=0.03)
-    parser.add_argument("--logging-steps", type=int, default=100)
-    parser.add_argument("--save-steps", type=int, default=1000)
+    parser.add_argument("--logging-steps", type=int, default=50)
+    parser.add_argument("--save-steps", type=int, default=2000)
     parser.add_argument("--evaluation-steps", type=int, default=2000)
-    parser.add_argument("--max-length", type=int, default=960)
+    parser.add_argument("--max-length", type=int, default=2700)
     parser.add_argument("--bf16", action="store_true", default=True)
     parser.add_argument("--tf32", action="store_true", default=False)
     parser.add_argument("--gradient-checkpointing", action="store_true")
@@ -196,20 +204,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use-flash-attn",
         action="store_true",
-        help="Enable FlashAttention/SDP fused kernels if available.",
+        help="Enable FlashAttention-2 kernels via use_flash_attention_2 flag when loading the base model.",
     )
-    parser.add_argument("--adapter-name", default="DoSE_clmoe")
+    parser.add_argument("--adapter-name", default="dose")
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument(
         "--target-modules",
         nargs="*",
-        default=[
-            "up_proj",
-            "down_proj",
-            "gate_proj",
-        ],
+        default=["up_proj", "down_proj", "gate_proj"],
     )
     parser.add_argument(
         "--lora-layer-indices",
@@ -217,12 +221,12 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Comma/range list of transformer layer indices to apply LoRA (e.g. '0-7,20,21'). Empty means all layers.",
     )
-    parser.add_argument("--expert-num", type=int, default=4)
+    parser.add_argument("--expert-num", type=int, default=3)
     parser.add_argument("--shared-rank", type=int, default=8)
     parser.add_argument("--private-rank", type=int, default=8)
     parser.add_argument("--orthogonal-weight", type=float, default=1e-3)
     parser.add_argument("--task-families", nargs="*", default=list(DEFAULT_TASK_FAMILIES))
-    parser.add_argument("--router-dropout", type=float, default=0)
+    parser.add_argument("--router-dropout", type=float, default=0.0)
     parser.add_argument("--global-router-weight", type=float, default=0.5)
     parser.add_argument("--save-total-limit", type=int, default=3)
     parser.add_argument("--push-to-hub", action="store_true")
@@ -231,44 +235,51 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_datasets(args: argparse.Namespace) -> Tuple[MyDocMSUDataset, MyDocMSUDataset | None, TaskVocabulary]:
-    train_path = Path(args.train_file)
-    image_root = Path(args.image_root)
+def build_datasets(args: argparse.Namespace) -> Tuple[DocMSUPlusPlusDataset, DocMSUPlusPlusDataset | None, TaskVocabulary]:
+    train_path = resolve_repo_path(args.train_file)
+    image_root = resolve_repo_path(args.image_root)
 
     def _inject_image(sample: Dict) -> Dict:
-        if "image_url" not in sample:
-            sample["image_url"] = str(image_root / sample.get("image_id", ""))
+        sample = dict(sample)
+        image_ref = sample.get("image_url") or sample.get("image_id") or sample.get("id") or ""
+        image_name = Path(str(image_ref)).name
+        if image_name and "." not in image_name:
+            image_name = f"{image_name}.jpg"
+        image_path = Path(str(image_ref))
+        if not image_path.is_absolute():
+            image_path = image_root / image_name
+        sample["image_id"] = image_name
+        sample["image_url"] = str(image_path)
         return sample
 
     train_samples = [_inject_image(sample) for sample in load_samples(train_path)]
-    
-    # 支持不使用验证集的情况
-    eval_samples = []
+
+    eval_samples: List[Dict] = []
     if args.eval_file and args.eval_file.strip():
-        eval_path = Path(args.eval_file)
+        eval_path = resolve_repo_path(args.eval_file)
         if eval_path.exists() and eval_path.is_file():
             eval_samples = [_inject_image(sample) for sample in load_samples(eval_path)]
-    
+
     task_vocab = TaskVocabulary.build(train_samples + eval_samples)
 
     tmp_train_path = train_path
     tmp_eval_path = None
     if image_root != Path("."):
-        tmp_dir = Path(args.output_dir) / "tmp_DoSE"
+        tmp_dir = Path(args.output_dir) / "tmp_llava_dose"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_train_path = tmp_dir / "train.jsonl"
         with tmp_train_path.open("w", encoding="utf-8") as f:
             for sample in train_samples:
                 f.write(json.dumps(sample, ensure_ascii=False) + "\n")
-        
+
         if eval_samples:
             tmp_eval_path = tmp_dir / "val.jsonl"
             with tmp_eval_path.open("w", encoding="utf-8") as f:
                 for sample in eval_samples:
                     f.write(json.dumps(sample, ensure_ascii=False) + "\n")
 
-    train_dataset = MyDocMSUDataset(tmp_train_path, task_vocab)
-    eval_dataset = MyDocMSUDataset(tmp_eval_path, task_vocab) if eval_samples and tmp_eval_path else None
+    train_dataset = DocMSUPlusPlusDataset(tmp_train_path, task_vocab)
+    eval_dataset = DocMSUPlusPlusDataset(tmp_eval_path, task_vocab) if eval_samples and tmp_eval_path else None
     return train_dataset, eval_dataset, task_vocab
 
 
@@ -303,7 +314,7 @@ def save_inference_artifacts(
             "base_config": "config.json",
         },
     }
-    meta_path = output_dir / "DoSE_metadata.json"
+    meta_path = output_dir / "dose_metadata.json"
     with meta_path.open("w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
     base_config = Path(args.model_name) / "config.json"
@@ -323,7 +334,6 @@ def save_inference_artifacts(
 def main():
     args = parse_args()
     torch.backends.cuda.matmul.allow_tf32 = args.tf32
-    script_dir = Path(__file__).resolve().parent
     layer_indices = parse_layer_indices(args.lora_layer_indices)
     reserve_gpu_memory(args.reserve_gpu_mem_mb, args.reserve_gpu_device)
 
@@ -331,19 +341,10 @@ def main():
     if args.deepspeed:
         ds_path = Path(args.deepspeed)
         if not ds_path.is_absolute():
-            ds_path = (script_dir / ds_path).resolve()
+            ds_path = (REPO_ROOT / ds_path).resolve()
         if not ds_path.exists():
             raise FileNotFoundError(f"DeepSpeed config not found at {ds_path}")
         deepspeed_config = str(ds_path)
-
-    if args.use_flash_attn:
-        try:
-            torch.backends.cuda.enable_flash_sdp(True)
-            torch.backends.cuda.enable_mem_efficient_sdp(True)
-            torch.backends.cuda.enable_math_sdp(False)
-            print("[DoSE] FlashAttention/SDP kernels enabled.")
-        except AttributeError:
-            print("[DoSE] FlashAttention kernels not available in this PyTorch build.")
 
     train_dataset, eval_dataset, task_vocab = build_datasets(args)
     if len(train_dataset) == 0:
@@ -355,12 +356,15 @@ def main():
     if eval_dataset is not None:
         log_dataset_stats("eval", eval_dataset, task_vocab)
     else:
-        print("[DoSE] eval split: skipped (empty or not provided)")
+        print("[DOSE] eval split: skipped (empty or not provided)")
 
     processor = AutoProcessor.from_pretrained(args.model_name, trust_remote_code=True, use_fast=False)
     tokenizer = AutoTokenizer.from_pretrained(args.model_name, trust_remote_code=True, use_fast=False)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.padding_side = "right"
+
+    collator = LlavaNextDOSEDataCollator(processor, tokenizer, max_length=args.max_length)
 
     config = AutoConfig.from_pretrained(args.model_name, trust_remote_code=True)
     architecture = (config.architectures or [None])[0]
@@ -368,17 +372,24 @@ def main():
         raise ValueError("Unable to determine architecture from config; please set config.architectures.")
     module = importlib.import_module(f"transformers.models.{config.model_type}.modeling_{config.model_type}")
     model_cls = getattr(module, architecture)
+
+    model_kwargs = {
+        "torch_dtype": torch.bfloat16 if args.bf16 else torch.float16,
+        "device_map": "auto",
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+    }
+    if args.use_flash_attn:
+        model_kwargs["use_flash_attention_2"] = True
+        print("[DOSE] FlashAttention-2 requested via use_flash_attention_2 flag.")
+
     base_model = model_cls.from_pretrained(
         args.model_name,
-        torch_dtype=torch.bfloat16 if args.bf16 else torch.float16,
-        device_map="auto",
-        trust_remote_code=True,
+        **model_kwargs,
     )
     base_model.config.use_cache = False
 
-    collator = Qwen3VLCLMoEDataCollator(processor, tokenizer, max_length=args.max_length)
-
-    peft_config = DoSEConfig(
+    peft_config = OSMoELoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
@@ -395,10 +406,10 @@ def main():
     )
 
     adapters = {args.adapter_name: peft_config}
-    model = DoSEModel(base_model, adapters, args.adapter_name)
+    model = OSMoELoraModel(base_model, adapters, args.adapter_name)
     model.enable_input_require_grads()
 
-    wrapped_model = DoSETaskRouterWrapper(
+    wrapped_model = DOSETaskRouterWrapper(
         model,
         num_tasks=max(task_vocab.size, 1),
         expert_num=args.expert_num,
@@ -419,8 +430,8 @@ def main():
         weight_decay=args.weight_decay,
         warmup_ratio=args.warmup_ratio,
         logging_steps=args.logging_steps,
-    save_steps=args.save_steps,
-    eval_steps=args.evaluation_steps,
+        save_steps=args.save_steps,
+        eval_steps=args.evaluation_steps,
     eval_strategy="steps" if eval_dataset is not None else "no",
         save_strategy="steps",
         save_total_limit=args.save_total_limit,

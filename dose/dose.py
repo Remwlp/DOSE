@@ -61,7 +61,7 @@ def mark_only_lora_as_trainable(model: nn.Module, bias: str = "none") -> None:
     else:
         raise NotImplementedError
 @dataclass
-class DoSEConfig(LoraConfig):
+class OSMoELoraConfig(LoraConfig):
     expert_num: int = field(default=4)
     router_dropout: float = field(default=0.0)
     global_router_weight: float = field(default=0.5)
@@ -151,12 +151,12 @@ def _accumulate_orth_loss(value: torch.Tensor) -> None:
     OSMOE_ORTH_CONTEXT.set(value if current is None else current + value)
 
 
-class DoSELinear(nn.Module, LoraLayer):
+class OSMoELoraLinear(nn.Module, LoraLayer):
     def __init__(
         self,
         base_layer: nn.Module,
         adapter_name: str,
-        config: DoSEConfig,
+        config: OSMoELoraConfig,
     ) -> None:
         super().__init__()
         LoraLayer.__init__(self, base_layer)
@@ -362,7 +362,7 @@ class DoSELinear(nn.Module, LoraLayer):
         return (result + merged).to(previous_dtype)
 
 
-class DoSEModel(LoraModel):
+class OSMoELoraModel(LoraModel):
     def __init__(self, model: nn.Module, config, adapter_name: str):
         nn.Module.__init__(self)
         self.model = model
@@ -377,7 +377,7 @@ class DoSEModel(LoraModel):
             return None
         return int(match.group(1))
 
-    def add_adapter(self, adapter_name: str, config: Optional[DoSEConfig] = None) -> None:
+    def add_adapter(self, adapter_name: str, config: Optional[OSMoELoraConfig] = None) -> None:
         if config is not None:
             model_config = self.model.config.to_dict() if hasattr(self.model.config, "to_dict") else self.model.config
             config = self._prepare_lora_config(config, model_config)
@@ -388,7 +388,7 @@ class DoSEModel(LoraModel):
             self.set_adapter(adapter_name)
 
 
-    def _prepare_lora_config(self, peft_config: DoSEConfig, model_config):
+    def _prepare_lora_config(self, peft_config: OSMoELoraConfig, model_config):
         if peft_config.target_modules is None:
             raise ValueError("target_modules must be provided for OSMoE LoRA")
         if peft_config.inference_mode:
@@ -402,7 +402,7 @@ class DoSEModel(LoraModel):
         return parent, target, target_name
     
     def _find_and_replace(self, adapter_name: str) -> None:
-        config: DoSEConfig = self.peft_config[adapter_name]
+        config: OSMoELoraConfig = self.peft_config[adapter_name]
         is_target_in_model = False
         allowed_layers = config.layer_indices
         for key, module in list(self.model.named_modules())[::-1]:
@@ -430,11 +430,11 @@ class DoSEModel(LoraModel):
         if not is_target_in_model:
             raise ValueError("Target modules not found in base model")
 
-    def _create_osmoe_module(self, config: DoSEConfig, adapter_name: str, target: nn.Module) -> nn.Module:
+    def _create_osmoe_module(self, config: OSMoELoraConfig, adapter_name: str, target: nn.Module) -> nn.Module:
         if isinstance(target, torch.nn.Linear):
-            return DoSELinear(target, adapter_name, config)
+            return OSMoELoraLinear(target, adapter_name, config)
         if isinstance(target, Conv1D):
-            module = DoSELinear(target, adapter_name, config)
+            module = OSMoELoraLinear(target, adapter_name, config)
             module.is_target_conv_1d_layer = True
             return module
         raise ValueError(f"Unsupported target module {target}")
@@ -458,7 +458,7 @@ class DoSEModel(LoraModel):
         return outputs
 
 
-class DoSETaskRouterWrapper(nn.Module):
+class DOSETaskRouterWrapper(nn.Module):
     def __init__(
         self,
         model: nn.Module,

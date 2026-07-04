@@ -1,0 +1,57 @@
+{
+  "merge_statistics": {
+    "total_records": 14128,
+    "with_target_qa": 7128,
+    "with_object_qa": 5539,
+    "with_both_qa": 5539,
+    "missing_target_qa": 7000,
+    "missing_object_qa": 8589
+  },
+  "analysis_statistics": {
+    "total_records": 14128,
+    "category_distribution": {
+      "business": 1273,
+      "education": 1345,
+      "entertainment": 3360,
+      "environment": 825,
+      "health": 2107,
+      "politic": 1412,
+      "science": 687,
+      "sport": 1921,
+      "technology": 1198
+    },
+    "sarcasm_distribution": {
+      "Yes": 6874,
+      "No": 7254
+    },
+    "mechanism_distribution": {
+      "Situational Mismatch": 1015,
+      "Direct Image-Text Contradiction": 2235,
+      "Text-led Contextualization": 2143,
+      "Image-led Punchline": 779,
+      "Single-modality Dominant": 702
+    },
+    "modality_distribution": {
+      "Text-dominant": 4251,
+      "Image-dominant": 1073,
+      "Equal contribution": 1550
+    },
+    "intent_distribution": {
+      "To criticize/expose": 4753,
+      "To express discontent": 989,
+      "To entertain readers": 1026,
+      "To create absurdity": 104,
+      "To provoke thought": 3
+    },
+    "confidence_distribution": {
+      "High": 7051,
+      "Medium": 74,
+      "Low": 3
+    },
+    "qa_coverage": {
+      "target_qa": 7128,
+      "object_qa": 5539,
+      "both_qa": 5539
+    }
+  }
+}

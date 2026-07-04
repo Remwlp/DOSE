@@ -1,0 +1,8 @@
+torch
+transformers
+peft
+accelerate
+safetensors
+Pillow
+tqdm
+qwen-vl-utils

@@ -244,7 +244,7 @@ class TaskVocabulary:
         return cls(mapping=mapping, family_map=family_map)
 
 
-class MyDocMSUDataset:
+class DocMSUPlusPlusDataset:
     def __init__(self, path: Path, task_vocab: TaskVocabulary):
         with path.open("r", encoding="utf-8") as f:
             self.samples = [json.loads(line) for line in f if line.strip()]
@@ -261,15 +261,19 @@ class MyDocMSUDataset:
         sample_idx, variant = self.instances[idx]
         sample = self.samples[sample_idx]
         qa = build_prompt_and_answer(sample, variant)
+        image_ref = sample.get("image_url") or sample.get("image_id") or sample.get("id") or ""
+        image_path = Path(str(image_ref)).expanduser()
+        if image_path.name and not image_path.suffix:
+            image_path = image_path.with_suffix(".jpg")
         return {
             "prompt_text": qa["prompt"],
             "response_text": qa["response"],
-            "image_path": Path(sample.get("image_url")).expanduser(),
+            "image_path": image_path,
             "task_id": self.task_vocab.encode(variant["task_name"]),
         }
 
 
-class Qwen3VLCLMoEDataCollator:
+class Qwen3VLDOSEDataCollator:
     def __init__(self, processor, tokenizer, max_length: int = 8192, return_task_ids: bool = True):
         self.processor = processor
         self.tokenizer = tokenizer
@@ -378,7 +382,7 @@ class Qwen3VLCLMoEDataCollator:
         return model_inputs
 
 
-class LlavaNextCLMoEDataCollator:
+class LlavaNextDOSEDataCollator:
     def __init__(self, processor, tokenizer, max_length: int = 4096, system_prompt: str = SYSTEM_PROMPT, return_task_ids: bool = True):
         self.processor = processor
         self.tokenizer = tokenizer

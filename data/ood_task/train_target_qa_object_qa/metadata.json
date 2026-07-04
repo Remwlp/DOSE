@@ -1,0 +1,14 @@
+{
+  "split_name": "train_target_qa_object_qa",
+  "train_tasks": [
+    "object_qa",
+    "target_qa"
+  ],
+  "test_tasks": [
+    "dominant_modality",
+    "is_sarcastic",
+    "sarcasm_mechanism",
+    "sarcastic_intent"
+  ],
+  "num_samples": 14128
+}
